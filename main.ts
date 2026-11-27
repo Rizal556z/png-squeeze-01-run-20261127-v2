@@ -13,10 +13,11 @@
 //        - RGB (type 2) / RGBA (type 6) otherwise, with a tRNS key instead of an alpha
 //          channel when every non-opaque pixel shares one fully transparent value.
 //   3. For each form, try every filter choice per row — fixed 0..4, minimum-sum,
-//      fewest-distinct-pairs, and brute force (each row's five filters weighed by a
-//      small deflate over the 32 KiB written before it) — screened by zlib level 6.
-//   4. Re-deflate the two best candidates at level 9 (default and filtered strategy)
-//      and keep the smallest file. Everything is fixed work: no clock, no randomness,
+//      fewest-distinct-pairs, minimum-entropy, and brute force (each row's five
+//      filters weighed by a small deflate over the 32 KiB written before it) —
+//      screened by zlib level 6.
+//   4. Re-deflate the two best candidates at level 9 (default, filtered and RLE
+//      strategies) and keep the smallest file. Everything is fixed work: no clock, no randomness,
 //      so two executions write identical bytes.
 //
 // Node 22 built-ins only (fs, path, zlib). No dependencies, no network.
@@ -348,8 +349,23 @@ function pairsOf(row, seen, stamp) {
   return n;
 }
 
+// Estimated Huffman cost of a filtered row in bits: sum over byte values of
+// count * log2(total / count). A different lens from minimum-sum (which leans
+// on matchable runs) and from fewest-pairs (which leans on a small alphabet).
+function entropyOf(row) {
+  const counts = new Uint32Array(256);
+  for (let i = 0; i < row.length; i++) counts[row[i]]++;
+  let bits = 0;
+  const total = row.length;
+  for (let v = 0; v < 256; v++) {
+    const c = counts[v];
+    if (c !== 0) bits += c * (Math.log2(total) - Math.log2(c));
+  }
+  return bits;
+}
+
 const BRUTE_CONTEXT = 32768;
-const BRUTE_LEVEL = 4;
+const BRUTE_LEVEL = 6;
 
 // The filtered rows of `samples` under `choice`: a fixed filter 0..4 for every
 // row, or 'minsum' / 'pairs' / 'brute' choosing per row (lowest type on a tie).
@@ -376,6 +392,7 @@ function filtered(samples, width, height, bpp, choice) {
       let cost;
       if (choice === 'minsum') cost = signedSum(trial[t].subarray(1));
       else if (choice === 'pairs') cost = pairsOf(trial[t].subarray(1), seen, ++stamp);
+      else if (choice === 'entropy') cost = entropyOf(trial[t].subarray(1));
       else {
         const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
         cost = deflateSync(
@@ -404,6 +421,7 @@ const SCREEN = { level: 6, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }
 const FINISH = [
   { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
   { level: 9, memLevel: 9, strategy: constants.Z_FILTERED },
+  { level: 9, memLevel: 9, strategy: constants.Z_RLE },
 ];
 
 function formsOf(rgba) {
@@ -411,7 +429,7 @@ function formsOf(rgba) {
   const forms = [];
   if (colours !== null) {
     for (const [order, filters] of [
-      ['count', [0]],
+      ['count', [0, 'minsum', 'brute']],
       ['luminance', [0, 'minsum', 'brute']],
     ]) {
       const p = paletteForm(rgba, colours, order);
@@ -436,7 +454,7 @@ function formsOf(rgba) {
     samples: samplesOf(rgba, ct),
     plte: null,
     trns,
-    filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'],
+    filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'entropy', 'brute'],
   });
   return forms;
 }
